@@ -5,63 +5,188 @@
 //   失败时给原因编号 why（loudness 没定响度、loud 响度没达到、changed 导的时候工程改了、interrupted 导到一半服务停了、failed 别的），页面照编号说话，原文只进日志。
 // 成片里记的工程版本等于工程现在的版本、帧数也对得上才算导好了，手机直接下载；工程又改过、或成片没有版本标记（拷进来的、另外处理过的）都算过期，要重新导。
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fromOtio } from '../../../vibecut/engine/core/otio.mjs';
 import { allItems } from '../../../vibecut/engine/core/model.mjs';
+import { apply } from '../../../vibecut/engine/core/ops.mjs';
 import { totalFrames } from '../../../vibecut/engine/core/render.mjs';
-import { lockState, revOf } from '../../../vibecut/engine/store.mjs';
+import { edit, hold, lockState, revOf } from '../../../vibecut/engine/store.mjs';
 import { finalPath, preflightAudio, readFinal, whole } from '../../../vibecut/engine/tools/deliver.mjs';
+import { fileOf } from '../lib/portable.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const CUT_CLI = path.resolve(here, '..', '..', '..', 'vibecut', 'engine', 'tools', 'cli.mjs');
 const IMAGES = /\.(png|jpe?g|webp|gif|bmp|heic)$/i;
-const localPath = url => (url?.startsWith('file:') ? fileURLToPath(url) : url?.startsWith('/') || /^[A-Za-z]:[\\/]/.test(url || '') ? url : null);
+const VIDEOS = /\.(mp4|mov|m4v|webm|mkv)$/i;
+const AUDIOS = /\.(m4a|mp3|wav|aac|ogg|opus|flac)$/i;
+const SOURCE_MEDIA = /\.(mp4|mov|m4v|webm|mkv|m4a|mp3|wav|aac|ogg|opus|flac|png|jpe?g|webp|gif|bmp|heic)$/i;
+const kindOf = name => (IMAGES.test(name) ? 'image' : VIDEOS.test(name) ? 'video' : AUDIOS.test(name) ? 'audio' : 'other');
+const localPath = fileOf;
 
 export function createCutTools({ dirFor, versions, node = process.execPath, cli = CUT_CLI, addMedia = null, preflight = preflightAudio, sendToChat = null, chatBusy = async () => false, maxAutoFix = 2, fixPollMs = 3000, fixSettleMs = 30000, fixTimeoutMs = 10 * 60 * 1000, log = () => {} }) {
   const pick = (vs, variant) => vs.find(x => x.id === variant) || vs.find(x => x.id === '') || vs[0];
-  const fileUrl = (id, rel) => `/edit/cut/file/${encodeURIComponent(id)}/${rel.split(/[\\/]/).map(encodeURIComponent).join('/')}`;
+  const fileUrl = (id, rel, info = null) => {
+    const v = info ? `${Math.round(info.mtimeMs)}-${info.size}` : '';
+    return `/edit/cut/file/${encodeURIComponent(id)}/${rel.split(/[\\/]/).map(encodeURIComponent).join('/')}${v ? `?v=${encodeURIComponent(v)}` : ''}`;
+  };
 
-  // 这一版的素材清单
+  // 这一版的素材清单：合并已有工程的素材表与 sources/ 目录里的媒体文件（尚未建工程的新项目也能直接看到刚上传的素材和录音）
   async function media(id, variant = '') {
-    const v = pick(await versions(id), variant), where = await dirFor(id);
-    if (!v || !where) return null;
-    const p = fromOtio(JSON.parse(await readFile(v.file, 'utf8')));
-    const used = new Set(allItems(p).map(c => c.media).filter(Boolean));
-    // 派生素材（降噪、分离出来的）记在原素材名下：时间轴上用了派生的也算原素材用上了
-    for (const [k, m] of Object.entries(p.media)) if (m?.from && used.has(k)) { let r = m.from; while (p.media[r]?.from) r = p.media[r].from; used.add(r); }
-    const home = path.resolve(where.dir), out = [];
-    for (const [k, m] of Object.entries(p.media)) {
-      if (!m || m.from) continue;
-      const f = localPath(m.url), rel = f ? path.relative(home, f) : '';
-      const inside = !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
-      const there = f ? await stat(f).then(s => s.isFile(), () => false) : false;
+    const where = await dirFor(id);
+    if (!where) return null;
+    const v = pick(await versions(id), variant);
+    const home = path.resolve(where.dir), out = [], seen = new Set();
+    const markSeen = async f => {
+      seen.add(path.resolve(f));
+      const real = await realpath(f).catch(() => null);
+      if (real) seen.add(real);
+    };
+    if (v) {
+      const p = fromOtio(JSON.parse(await readFile(v.file, 'utf8')));
+      const used = new Set(allItems(p).map(c => c.media).filter(Boolean));
+      // 派生素材（降噪、分离出来的）记在原素材名下：时间轴上用了派生的也算原素材用上了
+      for (const [k, m] of Object.entries(p.media)) if (m?.from && used.has(k)) { let r = m.from; while (p.media[r]?.from) r = p.media[r].from; used.add(r); }
+      for (const [k, m] of Object.entries(p.media)) {
+        if (!m || m.from) continue;
+        const f = localPath(m.url), rel = f ? path.relative(home, f) : '';
+        const inside = !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+        const info = f ? await stat(f).then(s => (s.isFile() ? s : null), () => null) : null;
+        if (f) await markSeen(f);
+        out.push({
+          id: k, name: m.name || (f ? path.basename(f) : k),
+          kind: IMAGES.test(f || m.name || '') ? 'image' : m.video ? 'video' : m.audio ? 'audio' : 'other',
+          duration: (Number(m.duration) || 0) / p.fps, used: used.has(k), missing: !info,
+          ...(inside && info ? { url: fileUrl(id, rel, info) } : {}),
+        });
+      }
+    }
+    // 补入 sources/ 目录里尚未写入工程素材表的媒体文件（例如刚上传的录音或新项目尚未创建 剪辑.otio 时的素材）
+    const homeReal = await realpath(home).catch(() => home);
+    const srcDir = path.join(home, 'sources');
+    for (const n of await readdir(srcDir).catch(() => [])) {
+      if (n.startsWith('.') || n.endsWith('.lock') || !SOURCE_MEDIA.test(n)) continue;
+      const f = path.join(srcDir, n);
+      if (seen.has(path.resolve(f))) continue;
+      const real = await realpath(f).catch(() => null);
+      if (!real || !real.startsWith(homeReal + path.sep) || seen.has(real)) continue;
+      const info = await stat(real).then(s => (s.isFile() ? s : null), () => null);
+      if (!info) continue;
       out.push({
-        id: k, name: m.name || (f ? path.basename(f) : k),
-        kind: IMAGES.test(f || m.name || '') ? 'image' : m.video ? 'video' : m.audio ? 'audio' : 'other',
-        duration: (Number(m.duration) || 0) / p.fps, used: used.has(k), missing: !there,
-        ...(inside && there ? { url: fileUrl(id, rel) } : {}),
+        id: `source:${n}`,
+        name: path.parse(n).name,
+        kind: kindOf(n),
+        duration: 0,
+        used: false,
+        missing: false,
+        url: fileUrl(id, `sources/${n}`, info),
       });
     }
     // 用上的在前，同一组里按名字
     return out.sort((a, b) => Number(b.used) - Number(a.used) || a.name.localeCompare(b.name, 'zh'));
   }
 
-  // 手机传进 sources/ 的几个文件加进每一版的素材表
+  // 手机传进 sources/ 的几个文件加进每一版的素材表；尚无工程时文件已在 sources/，media() 会直接列出
   async function add(id, names) {
-    const where = await dirFor(id, { exact: true }), vs = await versions(id, { exact: true });
-    if (!where || !vs.length) return null;
+    const where = await dirFor(id, { exact: true });
+    if (!where) return null;
     const dir = path.join(where.dir, 'sources'), files = [];
     for (const n of names) {
       const f = path.join(dir, path.basename(String(n)));
       if (path.dirname(f) === dir && await stat(f).then(s => s.isFile(), () => false)) files.push(f);
     }
     if (!files.length) return { added: 0 };
+    const vs = await versions(id, { exact: true });
+    if (!vs.length) return { added: files.length };
     const doAdd = addMedia || (await import('../../../vibecut/engine/tools/cli.mjs')).addMedia;
     for (const v of vs) await doAdd(v.file, files, { who: 'agent' });
     log(`剪辑：手机加了 ${files.length} 个素材`);
     return { added: files.length };
+  }
+
+  const trash = async f => (await import('../../../vibecut/engine/tools/cli.mjs')).toTrash(f);
+  // 删除素材：从所有版本工程素材表移除，本项目 sources/ 下的对应文件移到废纸篓（原片没有别的备份）；时间轴上正在用的拒绝删除
+  async function remove(id, mediaId) {
+    const mid = String(mediaId || '').trim();
+    if (!mid) return { status: 400, error: '没指定要删哪个素材' };
+    const where = await dirFor(id, { exact: true });
+    if (!where) return { status: 404, error: '没有这个视频' };
+    const home = path.resolve(where.dir);
+    const homeReal = await realpath(home).catch(() => home);
+    const sourcesReal = path.join(homeReal, 'sources');
+    const inSources = async f => {
+      if (!f) return '';
+      const real = await realpath(f).catch(() => '');
+      return real && real.startsWith(sourcesReal + path.sep) ? real : '';
+    };
+
+    // 1. 尚未写入工程素材表的 sources/ 文件（id 形如 source:<文件名>）
+    if (mid.startsWith('source:')) {
+      const name = path.basename(mid.slice('source:'.length));
+      if (!name || name === '.' || name === '..' || name.startsWith('.')) return { status: 400, error: '素材编号无效' };
+      const real = await inSources(path.join(home, 'sources', name));
+      if (!real) return { status: 404, error: '找不到这个素材' };
+      await trash(real);
+      log(`剪辑：手机删了素材 ${name}`);
+      return { ok: true, removed: name };
+    }
+
+    // 2. 剪辑工程素材表里的素材：先检查所有版本的时间轴是否正在用
+    const vs = await versions(id, { exact: true });
+    if (!vs.length) return { status: 404, error: '找不到这个素材' };
+    const matchedFiles = new Set();
+    let foundAny = false;
+    const targetsByVersion = [];
+    for (const v of vs) {
+      let p;
+      try { p = fromOtio(JSON.parse(await readFile(v.file, 'utf8'))); } catch { continue; }
+      const m = p.media?.[mid];
+      if (!m) continue;
+      foundAny = true;
+      const used = new Set(allItems(p).map(c => c.media).filter(Boolean));
+      for (const [k, item] of Object.entries(p.media)) {
+        if (item?.from && used.has(k)) { let r = item.from; while (p.media[r]?.from) r = p.media[r].from; used.add(r); }
+      }
+      if (used.has(mid)) return { status: 409, error: '时间轴上正在用这个素材，不能直接删' };
+      const idsToDrop = [mid];
+      for (const [k, item] of Object.entries(p.media)) {
+        if (!item?.from) continue;
+        let r = item.from;
+        while (p.media[r]?.from) r = p.media[r].from;
+        if (r === mid) idsToDrop.push(k);
+      }
+      const f = localPath(m.url);
+      const real = await inSources(f);
+      if (real) matchedFiles.add(real);
+      targetsByVersion.push({ file: v.file, ids: idsToDrop, name: m.name || mid });
+    }
+    if (!foundAny) return { status: 404, error: '找不到这个素材' };
+
+    for (const t of targetsByVersion) {
+      const lease = await hold(t.file, 'agent', { what: `删素材「${t.name}」` });
+      try {
+        await edit(t.file, p => ({ project: apply(p, { type: 'removeMedia', ids: t.ids }).project }), { held: true });
+      } finally { await lease.release(); }
+    }
+    // 确认项目里没有任何版本再引用该 sources/ 文件后，才安全删磁盘文件
+    for (const real of matchedFiles) {
+      let stillReferenced = false;
+      for (const v of vs) {
+        try {
+          const p = fromOtio(JSON.parse(await readFile(v.file, 'utf8')));
+          for (const item of Object.values(p.media || {})) {
+            if (!item?.url) continue;
+            const other = await inSources(localPath(item.url));
+            if (other && other === real) { stillReferenced = true; break; }
+          }
+        } catch { /* 忽略读不到的版本 */ }
+        if (stillReferenced) break;
+      }
+      if (!stillReferenced) await trash(real);
+    }
+    log(`剪辑：手机删了素材 ${mid}`);
+    return { ok: true, removed: mid };
   }
 
   // 导出：一版一个任务（工程文件 → { status, progress, why, detail, attempt, maxAttempts, exhausted }）
@@ -321,5 +446,5 @@ export function createCutTools({ dirFor, versions, node = process.execPath, cli 
   }
   const exporting = () => [...jobs.values()].some(j => j.status === 'running' || j.status === 'fixing');
   const close = () => { closed = true; for (const f of [...fixTimers.keys()]) clearFixTimer(f); };
-  return { media, add, audioCheck, exportStatus, startExport, exporting, close };
+  return { media, add, remove, audioCheck, exportStatus, startExport, exporting, close };
 }

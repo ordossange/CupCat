@@ -178,12 +178,11 @@ test('手机录音页的提词稿能改：页面上是输入框，改了存回�
     assert.match(page.html, /<textarea id="script-body"/);
     assert.doesNotMatch(page.html, /<section id="script-box"[^>]*hidden/);
     assert.match(page.html, /id="script-loading"/);
-    // 提词稿占满中间（默认页签），录好的在另一个页签，录音的几样在最下面一条
-    assert.match(page.html, /id="tab-script"[^>]*aria-selected="true"/);
-    assert.doesNotMatch(page.html, /id="tab-en"/);
+    // 提词稿占满中间，不再有「已录音频」页签，录音栏在最下面，带 toast 提示
+    assert.doesNotMatch(page.html, /id="tab-takes"|id="takes-box"|id="tab-script"|id="tab-en"/);
     assert.match(page.html, /id="script-save"[^>]*>保存/);
-    assert.match(page.html, /<section id="takes-box"[^>]*hidden/);
-    assert.ok(page.html.indexOf('id="deck"') > page.html.indexOf('id="takes-box"'), '录音栏在最下面');
+    assert.match(page.html, /id="toast"[^>]*hidden/);
+    assert.ok(page.html.indexOf('id="deck"') > page.html.indexOf('id="script-box"'), '录音栏在最下面');
     assert.ok(page.html.indexOf('id="float"') > page.html.indexOf('id="deck"'), '浮窗在录音栏内');
     // 没有稿子：存到 project/文案.txt
     assert.deepEqual(await call('GET', '/edit/cut/script?id=p1'), { code: 200, text: '', from: '', rev: '' });
@@ -204,6 +203,39 @@ test('手机录音页的提词稿能改：页面上是输入框，改了存回�
     assert.equal((await call('POST', '/edit/cut/script', { id: 'p1', text: '旧的', from: got.from, base: got.rev, by: '甲', seq: 1 })).stale, true);
     // 另一台设备手里是旧版本：不盖，交回现在的内容
     assert.deepEqual(await call('POST', '/edit/cut/script', { id: 'p1', text: '盖掉', from: got.from, base: got.rev, by: '乙', seq: 9e15 }), { code: 409, conflict: true, text: '改过的稿', rev: scriptRev('改过的稿'), from: '口播稿.txt' });
+    // 脚本画面打点与剪辑指令（project/cues.json）：无素材且无指令的空点自动过滤，带 rev/base 冲突校验，损坏文件返回 500 不冒充空数组
+    assert.deepEqual(await call('GET', '/edit/cut/cues?id=p1'), { code: 200, version: 1, cues: [], rev: '' });
+    const savedCues = await call('POST', '/edit/cut/cues', {
+      id: 'p1',
+      base: '',
+      cues: [
+        { id: 'empty', offset: 1, before: 'a', after: 'b' },
+        { id: 'c1', offset: 3, time: 12.345, source: 'transcript', before: '改过的', after: '稿', media: { name: '封面.png', kind: 'image', url: '/edit/cut/file/p1/sources/a.png' } },
+        { id: 'c2', offset: 4, source: 'script', before: '改过的稿', after: '', note: '这里去网上找一张对比图' },
+      ],
+    });
+    assert.equal(savedCues.code, 200);
+    assert.equal(savedCues.cues.length, 2);
+    assert.ok(savedCues.rev);
+    assert.equal(savedCues.cues[0].time, 12.35);
+    assert.equal(savedCues.cues[0].source, 'transcript');
+    assert.equal(savedCues.cues[0].media.name, '封面.png');
+    assert.equal(savedCues.cues[1].note, '这里去网上找一张对比图');
+    assert.deepEqual((await call('GET', '/edit/cut/cues?id=p1')).cues, savedCues.cues);
+    // 过期 base 返回 409 并不覆盖磁盘
+    const clashCues = await call('POST', '/edit/cut/cues', { id: 'p1', base: 'stale-rev', cues: [{ id: 'c3', offset: 0, note: '覆盖' }] });
+    assert.equal(clashCues.code, 409);
+    assert.equal(clashCues.conflict, true);
+    assert.equal(clashCues.cues.length, 2);
+    // 超限返回 400
+    assert.equal((await call('POST', '/edit/cut/cues', { id: 'p1', base: savedCues.rev, cues: Array.from({ length: 201 }, (_, i) => ({ id: `x${i}`, offset: 0, note: 'n' })) })).code, 400);
+    // 损坏文件返回 500，绝不冒充空数组
+    await writeFile(path.join(dir, 'project', 'cues.json'), '{broken');
+    assert.equal((await call('GET', '/edit/cut/cues?id=p1')).code, 500);
+    // GET /edit/cut/transcript：无剪辑工程时返回空 segments
+    const tr0 = await call('GET', '/edit/cut/transcript?id=p1');
+    assert.equal(tr0.code, 200);
+    assert.deepEqual(tr0.segments, []);
     assert.equal(await readFile(path.join(dir, '口播稿.txt'), 'utf8'), '改过的稿');
     // 不认识的 from 不写到别处：只落 project/文案.txt
     assert.equal((await call('POST', '/edit/cut/script', { id: 'p1', text: 'x', from: '../外面.txt', seq: 30 })).from, 'project/文案.txt');
@@ -347,6 +379,77 @@ test('手机「发布」读写交付清单（GET/POST /edit/cut/deliver）：只
     await writeFile(path.join(dir, 'project', 'deliverables.json'), '{坏掉');
     assert.equal((await call('POST', '/edit/cut/deliver', { id: 'p1', title: '不盖' })).code, 409);
     assert.equal(await readFile(path.join(dir, 'project', 'deliverables.json'), 'utf8'), '{坏掉');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('同名封面覆盖后：/edit/cut/deliver 和 /edit/cut/sheet 的 URL 指纹变化，/edit/cut/file/ 返回 no-store 且不走 304', async () => {
+  const { sendFile } = await import('../live/dj.mjs');
+  const http = await import('node:http');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'cut-cover-cache-'));
+  try {
+    await mkdir(path.join(dir, 'project'), { recursive: true });
+    await mkdir(path.join(dir, 'final'), { recursive: true });
+    const coverPath = path.join(dir, 'final', '封面-3x4.png');
+    await writeFile(coverPath, 'cover-v1');
+    await writeFile(path.join(dir, 'project', 'deliverables.json'), JSON.stringify({
+      covers: [{ name: '竖版 3:4', path: 'final/封面-3x4.png' }],
+    }));
+    const thumbPath = path.join(dir, 'final', 'thumb.jpg');
+    await writeFile(thumbPath, 'thumb-v1');
+    const cut = createEditCut({
+      vibecutFor: async () => null,
+      dirFor: async id => (id === 'p1' ? { dir } : null),
+      fileThumb: async () => thumbPath,
+      sendFile,
+    });
+    const server = http.createServer(async (req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      await cut.handle({
+        req, res, url,
+        send: (code, v) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(v)); },
+        body: async () => ({}),
+      });
+    });
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+      const d1 = await (await fetch(`${base}/edit/cut/deliver?id=p1`)).json();
+      const s1 = await (await fetch(`${base}/edit/cut/sheet?id=p1`)).text();
+      assert.match(d1.covers[0].url, /\?v=\d+-\d+$/);
+      assert.ok(s1.includes(d1.covers[0].url), 'sheet 页面封面 URL 也带指纹');
+      const f1 = await fetch(`${base}${d1.covers[0].url}`, { headers: { 'If-Modified-Since': new Date(Date.now() + 60000).toUTCString() } });
+      assert.equal(f1.status, 200, '不走 304');
+      assert.equal(f1.headers.get('cache-control'), 'no-store');
+      assert.equal(await f1.text(), 'cover-v1');
+
+      await writeFile(coverPath, 'cover-v2-longer');
+      const d2 = await (await fetch(`${base}/edit/cut/deliver?id=p1`)).json();
+      assert.notEqual(d2.covers[0].url, d1.covers[0].url, '覆盖同名封面后 URL 指纹变化');
+      const f2 = await fetch(`${base}${d2.covers[0].url}`);
+      assert.equal(await f2.text(), 'cover-v2-longer');
+      const showHtml = await (await fetch(`${base}/edit/cut/show/p1/final/${encodeURIComponent('封面-3x4.png')}`)).text();
+      assert.ok(showHtml.includes(d2.covers[0].url), '/edit/cut/show/ 页面图片 URL 也带指纹');
+      const th = await fetch(`${base}/edit/cut/file/p1/final/${encodeURIComponent('封面-3x4.png')}?thumb=1`, { headers: { 'If-Modified-Since': new Date(Date.now() + 60000).toUTCString() } });
+      assert.equal(th.status, 200);
+      assert.equal(th.headers.get('cache-control'), 'no-store');
+
+      // 动态 HTML 响应统一带 frame-ancestors CSP
+      const wantCsp = "frame-ancestors 'self' http://127.0.0.1:* http://localhost:*";
+      for (const u of [
+        `${base}/edit/cut/sheet?id=p1`,
+        `${base}/edit/cut/recorder?id=missing`,
+        `${base}/edit/cut/show/p1/final/${encodeURIComponent('封面-3x4.png')}`,
+        `${base}/edit/cut/?id=p1`,
+      ]) {
+        const r = await fetch(u);
+        assert.match(r.headers.get('content-security-policy') || '', new RegExp(wantCsp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), u);
+      }
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
